@@ -21,6 +21,12 @@ The process goes as follows:
 
 The service will deploy the scenes in different Catalysts depending on the environment they're in.
 
+### Batched (partial) uploads
+
+Large scenes are uploaded in batches (`partial=true`). The linker checks every batch and forwards it to the Catalyst re-signed with its wallet; batches after the first are checked against the entity file staged on the Catalyst.
+
+Because every batch is signed by the same wallet and sent from the same IP, the Catalyst counts all linker users as one deployer and one client. Its partial upload quotas (uploads in progress and staged bytes per deployer, upload rate, concurrent uploads per IP) are shared by everyone deploying through the linker, so one user's stalled uploads can get other users `429`s until they expire (up to about an hour). The `linker_catalyst_throttled_counter` metric counts those `429`s.
+
 ## 🤖 AI Agent Context
 
 **Service Purpose:** Enables authorized users to deploy scenes to Decentraland Foundation-owned lands without requiring contract ownership or manager permissions. Acts as a proxy Catalyst that validates authorizations and re-signs entities with a privileged wallet.
