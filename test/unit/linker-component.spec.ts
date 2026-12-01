@@ -332,6 +332,38 @@ describe('when using the linker component', () => {
           expect(result).toEqual({ success: true, status: 200, response: { creationTimestamp: 1700000000000 } })
         })
       })
+      describe('and the catalyst stages the batch with thousands of hashes still missing', () => {
+        let result: UploadResult
+        let missing: string[]
+
+        beforeEach(async () => {
+          missing = Array.from({ length: 5000 }, (_, i) => `bafkreimissing${String(i).padStart(45, '0')}`)
+          mockFetcher.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ missing }), { status: 202 }))
+          result = await component.uploadToCatalyst(entityId, files, { partial: true })
+        })
+
+        it('should return the whole missing list', () => {
+          expect(result).toEqual({ success: true, status: 202, response: { missing } })
+        })
+      })
+
+      describe('and the catalyst success body is larger than any valid response', () => {
+        let result: UploadResult
+
+        beforeEach(async () => {
+          mockFetcher.fetch.mockResolvedValueOnce(new Response('x'.repeat(10 * 1024 * 1024 + 1), { status: 202 }))
+          result = await component.uploadToCatalyst(entityId, files, { partial: true })
+        })
+
+        it('should return a 502 instead of a truncated body', () => {
+          expect(result).toEqual({
+            success: false,
+            status: 502,
+            error: `The Catalyst response is larger than ${10 * 1024 * 1024} bytes`
+          })
+        })
+      })
+
       describe('and the catalyst rejects the batch with a Retry-After header', () => {
         let result: UploadResult
 

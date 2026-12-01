@@ -101,9 +101,10 @@ export function multipartParserWrapper<U, Ctx extends FormDataContext<U>, T exte
       stream.on('data', (data: Buffer) => {
         totalFileSize += data.length
         if (options.maxTotalFileSize !== undefined && totalFileSize > options.maxTotalFileSize) {
-          // Keep draining the body but stop buffering it.
+          // Keep draining the body but stop buffering it, dropping the files already parsed too.
           flagLimit('The upload exceeds the maximum total size')
           chunks.length = 0
+          for (const parsed of Object.keys(files)) delete files[parsed]
           return
         }
         chunks.push(data)
@@ -113,6 +114,7 @@ export function multipartParserWrapper<U, Ctx extends FormDataContext<U>, T exte
       // Surface file-stream errors so the parse rejects instead of silently dropping the file.
       stream.on('error', (err) => rejectFinished(err))
       stream.on('end', () => {
+        if (limitError) return
         files[name] = { ...info, fieldname: name, value: Buffer.concat(chunks) }
       })
     })

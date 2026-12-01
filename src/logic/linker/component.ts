@@ -15,8 +15,10 @@ import type { ISecretsComponent } from '../../adapters/secrets'
 const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000
 const UPLOAD_HEADERS = Object.freeze({ 'x-upload-origin': 'dcl_linker', 'X-Extend-CF-Timeout': '600' })
 const STAGED_ENTITY_TIMEOUT_MS = 30 * 1000
-// Catalyst response bodies are small JSON documents; anything past this is cut off.
-const MAX_RESPONSE_TEXT_BYTES = 64 * 1024
+// Error bodies are only used for their message, so anything past this is cut off.
+const MAX_ERROR_TEXT_BYTES = 64 * 1024
+// A 202 lists every missing hash, which can't outgrow the entity file listing them.
+const MAX_SUCCESS_TEXT_BYTES = MAX_ENTITY_FILE_SIZE_BYTES
 
 // Reads at most maxBytes of a response body, cancelling the rest so the connection is released.
 async function readUpTo(response: Response, maxBytes: number): Promise<{ bytes: Buffer; truncated: boolean }> {
@@ -41,8 +43,13 @@ async function readUpTo(response: Response, maxBytes: number): Promise<{ bytes: 
   }
 }
 
-async function readText(response: Response): Promise<string> {
-  const { bytes } = await readUpTo(response, MAX_RESPONSE_TEXT_BYTES)
+async function readResponseText(response: Response): Promise<string> {
+  const ok = response.status >= 200 && response.status <= 299
+  const { bytes, truncated } = await readUpTo(response, ok ? MAX_SUCCESS_TEXT_BYTES : MAX_ERROR_TEXT_BYTES)
+  // A cut success body would hand the client broken JSON, so fail instead.
+  if (ok && truncated) {
+    throw new CatalystHttpError(502, `The Catalyst response is larger than ${MAX_SUCCESS_TEXT_BYTES} bytes`)
+  }
   return bytes.toString('utf-8')
 }
 
@@ -167,7 +174,7 @@ export async function createLinkerComponent(components: {
           : await deployEntity(entityId, files, authChain, abortController)
         return {
           status: response.status,
-          body: await readText(response),
+          body: await readResponseText(response),
           retryAfter: response.headers?.get('retry-after') ?? undefined
         }
       })
