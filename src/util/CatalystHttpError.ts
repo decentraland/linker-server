@@ -6,11 +6,13 @@ import { isErrorWithMessage } from '@dcl/core-commons'
 export class CatalystHttpError extends Error {
   status: number
   rawResponse?: string
+  retryAfter?: string
 
-  constructor(status: number, message: string, rawResponse?: string) {
+  constructor(status: number, message: string, rawResponse?: string, retryAfter?: string) {
     super(message)
     this.status = status
     this.rawResponse = rawResponse
+    this.retryAfter = retryAfter
   }
 
   /**

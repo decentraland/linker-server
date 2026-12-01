@@ -135,9 +135,14 @@ paths:
         Validates authorization and uploads an entity to the Catalyst.
         Requires a valid auth chain and authorization for all parcels in the entity.
 
-        With `partial=true`, the request is one batch of a partial (multi-request) deployment and is
-        forwarded as-is to the Catalyst. Only the first batch must include the entity file; later batches
-        are checked against the entity staged on the Catalyst.
+        The entity file must hash to `entityId`.
+
+        With `partial=true`, the request is one batch of a partial (multi-request) deployment: its files are
+        re-signed with the linker wallet and forwarded to the Catalyst. Only the first batch must include the
+        entity file; later batches are checked against the entity staged on the Catalyst.
+
+        Catalyst rejections are passed through with their status (e.g. 400, 404, 409, 429, 503) and, when
+        present, their `Retry-After` header.
       requestBody:
         required: true
         content:
@@ -158,7 +163,7 @@ paths:
                   type: string
                   enum:
                     - 'true'
-                  description: Marks the request as one batch of a partial deployment
+                  description: Marks the request as one batch of a partial deployment. Any other value is rejected.
       responses:
         '200':
           description: Entity uploaded successfully
@@ -188,7 +193,12 @@ paths:
                   - Address not found
                   - Missing access for N parcels
         '429':
-          description: Throttled by the Catalyst; carries its Retry-After header
+          description: Throttled by the Catalyst
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying, as sent by the Catalyst
+              schema:
+                type: string
         '500':
           description: Internal server error
 

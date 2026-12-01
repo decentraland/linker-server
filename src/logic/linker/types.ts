@@ -54,5 +54,5 @@ export interface ILinkerComponent {
    * @param entityId - The entity ID
    * @returns The entity file contents, or undefined when the Catalyst doesn't have it
    */
-  getStagedEntityFile: (entityId: string) => Promise<string | undefined>
+  getStagedEntityFile: (entityId: string) => Promise<Uint8Array | undefined>
 }

@@ -298,6 +298,33 @@ describe('when using the linker component', () => {
           expect(result).toEqual({ success: true, status: 200, response: { creationTimestamp: 1700000000000 } })
         })
       })
+      describe('and the catalyst rejects the batch with a Retry-After header', () => {
+        let result: UploadResult
+
+        beforeEach(async () => {
+          mockFetcher.fetch.mockResolvedValueOnce(
+            new Response('{"errors":["slow down"]}', { status: 429, headers: { 'retry-after': '7' } })
+          )
+          result = await component.uploadToCatalyst(entityId, files, { partial: true })
+        })
+
+        it('should return the status, the catalyst message and the Retry-After value', () => {
+          expect(result).toEqual({ success: false, status: 429, error: 'slow down', retryAfter: '7' })
+        })
+      })
+
+      describe('and the request to the catalyst fails', () => {
+        let result: UploadResult
+
+        beforeEach(async () => {
+          mockFetcher.fetch.mockRejectedValueOnce(new Error('socket hang up'))
+          result = await component.uploadToCatalyst(entityId, files, { partial: true })
+        })
+
+        it('should return success false with the network error', () => {
+          expect(result).toEqual({ success: false, error: 'socket hang up' })
+        })
+      })
     })
 
     describe('and the secret retrieval fails', () => {
@@ -312,8 +339,12 @@ describe('when using the linker component', () => {
       })
     })
   })
+
   describe('when reading a staged entity file from the Catalyst', () => {
+    let stagedEntityId: string
+
     beforeEach(async () => {
+      stagedEntityId = 'bafkreigdfc4cwbn3ckoxfdsvy7tskh5gizspwbqwr5qkl7w2rf6glvjaoq'
       mockConfig.requireString.mockResolvedValueOnce(TEST_CATALYST_DOMAIN)
       mockConfig.requireString.mockResolvedValueOnce(TEST_SECRET_ID)
       component = await createLinkerComponent({
@@ -325,30 +356,39 @@ describe('when using the linker component', () => {
     })
 
     describe('and the catalyst has the file', () => {
-      let result: string | undefined
+      let result: Uint8Array | undefined
 
       beforeEach(async () => {
         mockFetcher.fetch.mockResolvedValueOnce(new Response('{"pointers":["0,0"]}', { status: 200 }))
-        result = await component.getStagedEntityFile('bafkreiexample')
+        result = await component.getStagedEntityFile(stagedEntityId)
       })
 
       it('should return the file contents', () => {
-        expect(result).toBe('{"pointers":["0,0"]}')
+        expect(Buffer.from(result ?? []).toString()).toBe('{"pointers":["0,0"]}')
       })
 
-      it('should read it from the catalyst contents endpoint', () => {
+      it('should read it from the catalyst contents endpoint with a timeout', () => {
         expect(mockFetcher.fetch).toHaveBeenCalledWith(
-          `https://${TEST_CATALYST_DOMAIN}/content/contents/bafkreiexample`
+          `https://${TEST_CATALYST_DOMAIN}/content/contents/${stagedEntityId}`,
+          { timeout: 30 * 1000 }
+        )
+      })
+    })
+
+    describe('and the entity id is not a content hash', () => {
+      it('should reject without requesting the catalyst', async () => {
+        await expect(component.getStagedEntityFile('../../status')).rejects.toThrow(
+          'The entity id is not a valid content hash'
         )
       })
     })
 
     describe('and the catalyst does not have the file', () => {
-      let result: string | undefined
+      let result: Uint8Array | undefined
 
       beforeEach(async () => {
         mockFetcher.fetch.mockResolvedValueOnce(new Response('Not found', { status: 404 }))
-        result = await component.getStagedEntityFile('bafkreiexample')
+        result = await component.getStagedEntityFile(stagedEntityId)
       })
 
       it('should return undefined', () => {
@@ -356,13 +396,53 @@ describe('when using the linker component', () => {
       })
     })
 
-    describe('and the catalyst fails', () => {
+    describe('and the file declares a size above the entity file cap', () => {
+      let response: Response
+
       beforeEach(() => {
-        mockFetcher.fetch.mockResolvedValueOnce(new Response('boom', { status: 503 }))
+        response = new Response('x', { status: 200, headers: { 'content-length': String(10 * 1024 * 1024 + 1) } })
+        mockFetcher.fetch.mockResolvedValueOnce(response)
       })
 
-      it('should throw an error carrying the catalyst status', async () => {
-        await expect(component.getStagedEntityFile('bafkreiexample')).rejects.toMatchObject({ status: 503 })
+      it('should reject the entity id as not naming an entity file', async () => {
+        await expect(component.getStagedEntityFile(stagedEntityId)).rejects.toThrow(
+          'The entity id does not name an entity file'
+        )
+      })
+    })
+
+    describe('and the file streams past the entity file cap', () => {
+      beforeEach(() => {
+        const chunk = new Uint8Array(1024 * 1024)
+        let sent = 0
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            sent++
+            controller.enqueue(chunk)
+            if (sent > 20) controller.close()
+          }
+        })
+        mockFetcher.fetch.mockResolvedValueOnce(new Response(body, { status: 200 }))
+      })
+
+      it('should stop reading and reject the entity id as not naming an entity file', async () => {
+        await expect(component.getStagedEntityFile(stagedEntityId)).rejects.toThrow(
+          'The entity id does not name an entity file'
+        )
+      })
+    })
+
+    describe('and the catalyst fails with a Retry-After header', () => {
+      beforeEach(() => {
+        mockFetcher.fetch.mockResolvedValueOnce(new Response('boom', { status: 503, headers: { 'retry-after': '15' } }))
+      })
+
+      it('should throw an error carrying the catalyst status and Retry-After without the raw body in its message', async () => {
+        await expect(component.getStagedEntityFile(stagedEntityId)).rejects.toMatchObject({
+          status: 503,
+          retryAfter: '15',
+          message: 'The Catalyst could not serve the staged entity file (status 503)'
+        })
       })
     })
   })

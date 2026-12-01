@@ -19,6 +19,7 @@
     "@dcl/core-commons": "^0.10.1",
     "@dcl/crypto": "^3.7.0",
     "@dcl/fetch-component": "^1.1.1",
+    "@dcl/hashing": "^3.0.4",
     "@dcl/http-commons": "^2.0.0",
     "@dcl/http-requests-logger-component": "^1.0.0",
     "@dcl/http-server": "^2.1.0",

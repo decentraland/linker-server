@@ -3,8 +3,10 @@ import { createContentClient } from 'dcl-catalyst-client'
 import type { IConfigComponent, ILoggerComponent } from '@well-known-components/interfaces'
 import { type IFetchComponent, isErrorWithMessage } from '@dcl/core-commons'
 import { Authenticator } from '@dcl/crypto'
+import { InvalidRequestError } from '@dcl/http-commons'
 import { type AuthChain, AuthLinkType } from '@dcl/schemas'
 import { CatalystHttpError } from '../../util/CatalystHttpError'
+import { isValidEntityId } from '../../util/entity-id'
 import type { ILinkerComponent, UploadFiles, UploadOptions, UploadResult, ValidationResult } from './types'
 import type { ISecretsComponent } from '../../adapters/secrets'
 
@@ -12,6 +14,30 @@ import type { ISecretsComponent } from '../../adapters/secrets'
 // headers the linker has always sent.
 const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000
 const UPLOAD_HEADERS = Object.freeze({ 'x-upload-origin': 'dcl_linker', 'X-Extend-CF-Timeout': '600' })
+const STAGED_ENTITY_TIMEOUT_MS = 30 * 1000
+// The Catalyst's own cap on entity files.
+const MAX_ENTITY_FILE_SIZE_BYTES = 10 * 1024 * 1024
+
+// Reads a response body, giving up once it exceeds maxBytes so a large file is never buffered.
+async function readCapped(response: Response, maxBytes: number): Promise<Uint8Array> {
+  const tooLarge = () => new InvalidRequestError('The entity id does not name an entity file')
+  if (Number(response.headers.get('content-length')) > maxBytes) {
+    await response.body?.cancel()
+    throw tooLarge()
+  }
+  const chunks: Uint8Array[] = []
+  let size = 0
+  const reader = response.body?.getReader()
+  for (let read = await reader?.read(); read && !read.done; read = await reader?.read()) {
+    size += read.value.byteLength
+    if (size > maxBytes) {
+      await reader?.cancel()
+      throw tooLarge()
+    }
+    chunks.push(read.value)
+  }
+  return Buffer.concat(chunks)
+}
 
 /**
  * Creates the Linker component
@@ -162,7 +188,7 @@ export async function createLinkerComponent(components: {
       form.append(`authChain[${index}][signature]`, link.signature ?? '')
     })
     for (const [hash, file] of Object.entries(files)) {
-      form.append(hash, new Blob([new Uint8Array(file.value)]), hash)
+      form.append(hash, new Blob([file.value as Uint8Array<ArrayBuffer>]), hash)
     }
     logger.debug('Prepared partial deployment batch', { fileCount: Object.keys(files).length })
 
@@ -180,16 +206,27 @@ export async function createLinkerComponent(components: {
    * @param entityId - The entity ID
    * @returns The entity file contents, or undefined when the Catalyst doesn't have it
    */
-  async function getStagedEntityFile(entityId: string): Promise<string | undefined> {
-    const response = await fetcher.fetch(`https://${catalystDomain}/content/contents/${encodeURIComponent(entityId)}`)
-    const body = await response.text()
+  async function getStagedEntityFile(entityId: string): Promise<Uint8Array | undefined> {
+    if (!isValidEntityId(entityId)) {
+      throw new InvalidRequestError('The entity id is not a valid content hash')
+    }
+    const response = await fetcher.fetch(`https://${catalystDomain}/content/contents/${entityId}`, {
+      timeout: STAGED_ENTITY_TIMEOUT_MS
+    })
     if (response.status === 404) {
+      await response.body?.cancel()
       return undefined
     }
     if (!response.ok) {
-      throw new CatalystHttpError(response.status, `Could not read the staged entity file: ${body}`, body)
+      const rawResponse = await response.text()
+      throw new CatalystHttpError(
+        response.status,
+        `The Catalyst could not serve the staged entity file (status ${response.status})`,
+        rawResponse,
+        response.headers.get('retry-after') ?? undefined
+      )
     }
-    return body
+    return readCapped(response, MAX_ENTITY_FILE_SIZE_BYTES)
   }
 
   return {
