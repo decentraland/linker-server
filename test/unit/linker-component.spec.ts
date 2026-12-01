@@ -9,7 +9,7 @@ import { createConfigMockedComponent } from '../mocks/config-component-mock'
 import { createFetcherMockedComponent } from '../mocks/fetcher-component-mock'
 import { createLogsMockedComponent } from '../mocks/logger-component-mock'
 import type { ISecretsComponent } from '../../src/adapters/secrets'
-import type { ILinkerComponent, UploadFiles } from '../../src/logic/linker'
+import type { ILinkerComponent, UploadFiles, UploadResult } from '../../src/logic/linker'
 
 jest.mock('@dcl/crypto', () => ({
   Authenticator: {
@@ -213,6 +213,93 @@ describe('when using the linker component', () => {
       })
     })
 
+    describe('and the catalyst rejects the upload with a Retry-After header', () => {
+      beforeEach(() => {
+        deployMock.mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'retry-after': '30' }),
+          text: jest.fn().mockResolvedValue('{"errors":["Too many uploads"]}')
+        })
+      })
+
+      it('should return the status, the catalyst message and the Retry-After value', async () => {
+        const result = await component.uploadToCatalyst(entityId, files)
+        expect(result).toEqual({ success: false, status: 429, error: 'Too many uploads', retryAfter: '30' })
+      })
+    })
+
+    describe('and the upload is a partial deployment batch', () => {
+      let contentHash: string
+
+      beforeEach(() => {
+        contentHash = 'bafkreicontent'
+        files[contentHash] = { fieldname: contentHash, value: Buffer.from('content') }
+      })
+
+      describe('and the catalyst stages the batch', () => {
+        let result: UploadResult
+
+        beforeEach(async () => {
+          mockFetcher.fetch.mockResolvedValueOnce(
+            new Response(JSON.stringify({ missing: ['bafkreimissing'] }), { status: 202 })
+          )
+          result = await component.uploadToCatalyst(entityId, files, { partial: true })
+        })
+
+        it('should return success with the 202 status and the missing hashes', () => {
+          expect(result).toEqual({ success: true, status: 202, response: { missing: ['bafkreimissing'] } })
+        })
+
+        it('should post the batch to the catalyst partial entities endpoint with the upload headers', () => {
+          expect(mockFetcher.fetch).toHaveBeenCalledWith(
+            `https://${TEST_CATALYST_DOMAIN}/content/entities?partial=true`,
+            expect.objectContaining({
+              method: 'POST',
+              headers: { 'x-upload-origin': 'dcl_linker', 'X-Extend-CF-Timeout': '600' },
+              timeout: 10 * 60 * 1000
+            })
+          )
+        })
+
+        it('should send the entity id, the partial flag, the server auth chain and every file of the batch', async () => {
+          const form = mockFetcher.fetch.mock.calls[0][1]?.body as FormData
+          expect({
+            entityId: form.get('entityId'),
+            partial: form.get('partial'),
+            signer: form.get('authChain[0][payload]'),
+            entityFile: await (form.get(entityId) as Blob).text(),
+            contentFile: await (form.get(contentHash) as Blob).text()
+          }).toEqual({
+            entityId,
+            partial: 'true',
+            signer: '0xWalletAddress',
+            entityFile: 'entity content',
+            contentFile: 'content'
+          })
+        })
+
+        it('should not deploy through the content client', () => {
+          expect(deployMock).not.toHaveBeenCalled()
+        })
+      })
+
+      describe('and the catalyst publishes the deployment', () => {
+        let result: UploadResult
+
+        beforeEach(async () => {
+          mockFetcher.fetch.mockResolvedValueOnce(
+            new Response(JSON.stringify({ creationTimestamp: 1700000000000 }), { status: 200 })
+          )
+          result = await component.uploadToCatalyst(entityId, files, { partial: true })
+        })
+
+        it('should return success with the 200 status and the creation timestamp', () => {
+          expect(result).toEqual({ success: true, status: 200, response: { creationTimestamp: 1700000000000 } })
+        })
+      })
+    })
+
     describe('and the secret retrieval fails', () => {
       beforeEach(() => {
         mockSecrets.getSecret.mockRejectedValueOnce(new Error('Secret not found'))
@@ -222,6 +309,60 @@ describe('when using the linker component', () => {
         const result = await component.uploadToCatalyst(entityId, files)
         expect(result.success).toBe(false)
         expect(result.error).toBe('Secret not found')
+      })
+    })
+  })
+  describe('when reading a staged entity file from the Catalyst', () => {
+    beforeEach(async () => {
+      mockConfig.requireString.mockResolvedValueOnce(TEST_CATALYST_DOMAIN)
+      mockConfig.requireString.mockResolvedValueOnce(TEST_SECRET_ID)
+      component = await createLinkerComponent({
+        config: mockConfig,
+        logs: mockLogs,
+        secrets: mockSecrets,
+        fetcher: mockFetcher
+      })
+    })
+
+    describe('and the catalyst has the file', () => {
+      let result: string | undefined
+
+      beforeEach(async () => {
+        mockFetcher.fetch.mockResolvedValueOnce(new Response('{"pointers":["0,0"]}', { status: 200 }))
+        result = await component.getStagedEntityFile('bafkreiexample')
+      })
+
+      it('should return the file contents', () => {
+        expect(result).toBe('{"pointers":["0,0"]}')
+      })
+
+      it('should read it from the catalyst contents endpoint', () => {
+        expect(mockFetcher.fetch).toHaveBeenCalledWith(
+          `https://${TEST_CATALYST_DOMAIN}/content/contents/bafkreiexample`
+        )
+      })
+    })
+
+    describe('and the catalyst does not have the file', () => {
+      let result: string | undefined
+
+      beforeEach(async () => {
+        mockFetcher.fetch.mockResolvedValueOnce(new Response('Not found', { status: 404 }))
+        result = await component.getStagedEntityFile('bafkreiexample')
+      })
+
+      it('should return undefined', () => {
+        expect(result).toBeUndefined()
+      })
+    })
+
+    describe('and the catalyst fails', () => {
+      beforeEach(() => {
+        mockFetcher.fetch.mockResolvedValueOnce(new Response('boom', { status: 503 }))
+      })
+
+      it('should throw an error carrying the catalyst status', async () => {
+        await expect(component.getStagedEntityFile('bafkreiexample')).rejects.toMatchObject({ status: 503 })
       })
     })
   })

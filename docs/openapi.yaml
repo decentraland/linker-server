@@ -134,6 +134,10 @@ paths:
       description: |
         Validates authorization and uploads an entity to the Catalyst.
         Requires a valid auth chain and authorization for all parcels in the entity.
+
+        With `partial=true`, the request is one batch of a partial (multi-request) deployment and is
+        forwarded as-is to the Catalyst. Only the first batch must include the entity file; later batches
+        are checked against the entity staged on the Catalyst.
       requestBody:
         required: true
         content:
@@ -150,11 +154,28 @@ paths:
                 entityId:
                   type: string
                   description: The entity ID
+                partial:
+                  type: string
+                  enum:
+                    - 'true'
+                  description: Marks the request as one batch of a partial deployment
       responses:
         '200':
           description: Entity uploaded successfully
+        '202':
+          description: Partial deployment batch staged; content is still missing
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  missing:
+                    type: array
+                    items:
+                      type: string
+                    description: Content hashes the Catalyst still needs
         '400':
-          description: Missing required fields
+          description: Missing required fields, or rejected by the Catalyst
         '403':
           description: Authorization failed
           content:
@@ -166,6 +187,8 @@ paths:
                   - Invalid auth chain
                   - Address not found
                   - Missing access for N parcels
+        '429':
+          description: Throttled by the Catalyst; carries its Retry-After header
         '500':
           description: Internal server error
 

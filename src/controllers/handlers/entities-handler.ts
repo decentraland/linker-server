@@ -62,13 +62,25 @@ export async function entitiesHandler(
       throw new ForbiddenError('Auth chain payload does not match the entity id')
     }
 
-    // Get the entity file
+    const isPartial = formData.fields.partial?.value === 'true'
+
+    // Only the first batch of a partial deployment carries the entity file; later batches are
+    // checked against the copy staged on the catalyst.
     const entityFile = formData.files[entityId]
-    if (!entityFile) {
+    let entityContent: string
+    if (entityFile) {
+      entityContent = entityFile.value.toString('utf-8')
+    } else if (isPartial) {
+      const stagedEntityFile = await linker.getStagedEntityFile(entityId)
+      if (stagedEntityFile === undefined) {
+        throw new InvalidRequestError(
+          `The first partial request for an entity must include the entity file '${entityId}'`
+        )
+      }
+      entityContent = stagedEntityFile
+    } else {
       throw new InvalidRequestError('Missing entity file')
     }
-
-    const entityContent = entityFile.value.toString('utf-8')
 
     let entity: unknown
     try {
@@ -91,7 +103,7 @@ export async function entitiesHandler(
     }
 
     // Upload to Catalyst
-    const uploadResult = await linker.uploadToCatalyst(entityId, formData.files)
+    const uploadResult = await linker.uploadToCatalyst(entityId, formData.files, { partial: isPartial })
 
     if (!uploadResult.success) {
       // Reflect the catalyst's status (e.g. a 400 "entity already deployed") back to the
@@ -111,14 +123,17 @@ export async function entitiesHandler(
       metrics.increment('linker_entity_upload_counter', { status: 'error' })
       return {
         status,
+        ...(uploadResult.retryAfter ? { headers: { 'Retry-After': uploadResult.retryAfter } } : {}),
         body: { error: 'Catalyst upload failed', message }
       }
     }
 
-    metrics.increment('linker_entity_upload_counter', { status: 'success' })
+    // A 202 answers a partial batch that left content missing; its body lists the missing hashes.
+    const staged = isPartial && uploadResult.status === 202
+    metrics.increment('linker_entity_upload_counter', { status: staged ? 'staged' : 'success' })
 
     return {
-      status: 200,
+      status: staged ? 202 : 200,
       body: uploadResult.response as unknown as IHttpServerComponent.IResponse['body']
     }
   } catch (error) {

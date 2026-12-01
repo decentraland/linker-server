@@ -578,9 +578,270 @@ describe('when calling the entities handler', () => {
       expect(mockMetrics.increment).toHaveBeenCalledWith('linker_entity_upload_counter', { status: 'success' })
     })
 
-    it('should call uploadToCatalyst with the entityId and files', () => {
-      expect(mockLinker.uploadToCatalyst).toHaveBeenCalledWith('bafkreiexample', {
-        bafkreiexample: { fieldname: 'bafkreiexample', value: expect.any(Buffer) }
+    it('should call uploadToCatalyst with the entityId and files as a regular deployment', () => {
+      expect(mockLinker.uploadToCatalyst).toHaveBeenCalledWith(
+        'bafkreiexample',
+        { bafkreiexample: { fieldname: 'bafkreiexample', value: expect.any(Buffer) } },
+        { partial: false }
+      )
+    })
+  })
+
+  describe('and the catalyst throttles the upload with a Retry-After header', () => {
+    let result: IHttpServerComponent.IResponse
+
+    beforeEach(async () => {
+      mockAuthorizations = createAuthorizationsMockedComponent()
+      mockAuthorizations.checkAuthorization.mockResolvedValueOnce({ authorized: true, parcels: ['0,0'] })
+      mockAuthorizations.checkParcelAccess.mockResolvedValueOnce({ hasAccess: true, missingParcels: [] })
+
+      mockLinker = createLinkerMockedComponent()
+      mockLinker.validateAuthChain.mockResolvedValueOnce({
+        ok: true,
+        signerAddress: '0xauthorized',
+        signedEntityId: 'bafkreiexample'
+      })
+      mockLinker.uploadToCatalyst.mockResolvedValueOnce({
+        success: false,
+        status: 429,
+        error: 'Too many uploads',
+        retryAfter: '30'
+      })
+
+      result = await entitiesHandler({
+        formData: {
+          fields: {
+            ...createAuthChainFields([{ type: 'SIGNER', payload: '0xauthorized' }]),
+            entityId: { fieldname: 'entityId', value: 'bafkreiexample' }
+          },
+          files: {
+            bafkreiexample: { fieldname: 'bafkreiexample', value: Buffer.from(JSON.stringify({ pointers: ['0,0'] })) }
+          }
+        },
+        components: {
+          logs: mockLogs,
+          metrics: mockMetrics,
+          authorizations: mockAuthorizations,
+          linker: mockLinker
+        }
+      } as never)
+    })
+
+    it('should respond with a 429 carrying the catalyst Retry-After header', () => {
+      expect(result).toEqual({
+        status: 429,
+        headers: { 'Retry-After': '30' },
+        body: { error: 'Catalyst upload failed', message: 'Too many uploads' }
+      })
+    })
+  })
+
+  describe('and the request is a partial deployment batch', () => {
+    let fields: Record<string, { fieldname: string; value: string }>
+
+    beforeEach(() => {
+      fields = {
+        ...createAuthChainFields([{ type: 'SIGNER', payload: '0xauthorized' }]),
+        entityId: { fieldname: 'entityId', value: 'bafkreiexample' },
+        partial: { fieldname: 'partial', value: 'true' }
+      }
+      mockAuthorizations = createAuthorizationsMockedComponent()
+      mockAuthorizations.checkAuthorization.mockResolvedValueOnce({ authorized: true, parcels: ['0,0'] })
+      mockLinker = createLinkerMockedComponent()
+      mockLinker.validateAuthChain.mockResolvedValueOnce({
+        ok: true,
+        signerAddress: '0xauthorized',
+        signedEntityId: 'bafkreiexample'
+      })
+    })
+
+    describe('and the batch includes the entity file', () => {
+      let files: Record<string, { fieldname: string; value: Buffer }>
+
+      beforeEach(() => {
+        files = {
+          bafkreiexample: { fieldname: 'bafkreiexample', value: Buffer.from(JSON.stringify({ pointers: ['0,0'] })) },
+          bafkreicontent: { fieldname: 'bafkreicontent', value: Buffer.from('content') }
+        }
+        mockAuthorizations.checkParcelAccess.mockResolvedValueOnce({ hasAccess: true, missingParcels: [] })
+      })
+
+      describe('and the catalyst stages the batch with content still missing', () => {
+        let result: IHttpServerComponent.IResponse
+
+        beforeEach(async () => {
+          mockLinker.uploadToCatalyst.mockResolvedValueOnce({
+            success: true,
+            status: 202,
+            response: { missing: ['bafkreimissing'] }
+          })
+
+          result = await entitiesHandler({
+            formData: { fields, files },
+            components: {
+              logs: mockLogs,
+              metrics: mockMetrics,
+              authorizations: mockAuthorizations,
+              linker: mockLinker
+            }
+          } as never)
+        })
+
+        it('should respond with a 202 and the hashes the catalyst still needs', () => {
+          expect(result).toEqual({ status: 202, body: { missing: ['bafkreimissing'] } })
+        })
+
+        it('should forward every file of the batch as a partial deployment', () => {
+          expect(mockLinker.uploadToCatalyst).toHaveBeenCalledWith('bafkreiexample', files, { partial: true })
+        })
+
+        it('should check parcel access with the pointers of the uploaded entity file', () => {
+          expect(mockAuthorizations.checkParcelAccess).toHaveBeenCalledWith('0xauthorized', ['0,0'])
+        })
+
+        it('should not read the staged entity file from the catalyst', () => {
+          expect(mockLinker.getStagedEntityFile).not.toHaveBeenCalled()
+        })
+
+        it('should increment the staged upload counter', () => {
+          expect(mockMetrics.increment).toHaveBeenCalledWith('linker_entity_upload_counter', { status: 'staged' })
+        })
+      })
+
+      describe('and the catalyst publishes the deployment', () => {
+        let result: IHttpServerComponent.IResponse
+
+        beforeEach(async () => {
+          mockLinker.uploadToCatalyst.mockResolvedValueOnce({
+            success: true,
+            status: 200,
+            response: { creationTimestamp: 1700000000000 }
+          })
+
+          result = await entitiesHandler({
+            formData: { fields, files },
+            components: {
+              logs: mockLogs,
+              metrics: mockMetrics,
+              authorizations: mockAuthorizations,
+              linker: mockLinker
+            }
+          } as never)
+        })
+
+        it('should respond with a 200 and the creation timestamp', () => {
+          expect(result).toEqual({ status: 200, body: { creationTimestamp: 1700000000000 } })
+        })
+      })
+    })
+
+    describe('and the batch does not include the entity file', () => {
+      let files: Record<string, { fieldname: string; value: Buffer }>
+
+      beforeEach(() => {
+        files = { bafkreicontent: { fieldname: 'bafkreicontent', value: Buffer.from('content') } }
+      })
+
+      describe('and the catalyst has the staged entity file', () => {
+        beforeEach(() => {
+          mockLinker.getStagedEntityFile.mockResolvedValueOnce(JSON.stringify({ pointers: ['5,5'] }))
+        })
+
+        describe('and the signer has access to its parcels', () => {
+          let result: IHttpServerComponent.IResponse
+
+          beforeEach(async () => {
+            mockAuthorizations.checkParcelAccess.mockResolvedValueOnce({ hasAccess: true, missingParcels: [] })
+            mockLinker.uploadToCatalyst.mockResolvedValueOnce({
+              success: true,
+              status: 202,
+              response: { missing: [] }
+            })
+
+            result = await entitiesHandler({
+              formData: { fields, files },
+              components: {
+                logs: mockLogs,
+                metrics: mockMetrics,
+                authorizations: mockAuthorizations,
+                linker: mockLinker
+              }
+            } as never)
+          })
+
+          it('should check parcel access with the pointers of the staged entity', () => {
+            expect(mockAuthorizations.checkParcelAccess).toHaveBeenCalledWith('0xauthorized', ['5,5'])
+          })
+
+          it('should forward the batch to the catalyst as a partial deployment', () => {
+            expect(mockLinker.uploadToCatalyst).toHaveBeenCalledWith('bafkreiexample', files, { partial: true })
+          })
+
+          it('should respond with the catalyst 202', () => {
+            expect(result).toEqual({ status: 202, body: { missing: [] } })
+          })
+        })
+
+        describe('and the signer lacks access to its parcels', () => {
+          let result: IHttpServerComponent.IResponse
+
+          beforeEach(async () => {
+            mockAuthorizations.checkParcelAccess.mockResolvedValueOnce({ hasAccess: false, missingParcels: ['5,5'] })
+
+            result = await entitiesHandler({
+              formData: { fields, files },
+              components: {
+                logs: mockLogs,
+                metrics: mockMetrics,
+                authorizations: mockAuthorizations,
+                linker: mockLinker
+              }
+            } as never)
+          })
+
+          it('should respond with a 403 listing the missing parcels', () => {
+            expect(result).toEqual({
+              status: 403,
+              body: { error: 'Forbidden', message: 'Missing access for 1 parcels:\n5,5' }
+            })
+          })
+
+          it('should not upload to the catalyst', () => {
+            expect(mockLinker.uploadToCatalyst).not.toHaveBeenCalled()
+          })
+        })
+      })
+
+      describe('and the catalyst has no staged entity file', () => {
+        let result: IHttpServerComponent.IResponse
+
+        beforeEach(async () => {
+          mockLinker.getStagedEntityFile.mockResolvedValueOnce(undefined)
+
+          result = await entitiesHandler({
+            formData: { fields, files },
+            components: {
+              logs: mockLogs,
+              metrics: mockMetrics,
+              authorizations: mockAuthorizations,
+              linker: mockLinker
+            }
+          } as never)
+        })
+
+        it('should respond with a 400 asking for the entity file', () => {
+          expect(result).toEqual({
+            status: 400,
+            body: {
+              error: 'Bad request',
+              message: "The first partial request for an entity must include the entity file 'bafkreiexample'"
+            }
+          })
+        })
+
+        it('should not upload to the catalyst', () => {
+          expect(mockLinker.uploadToCatalyst).not.toHaveBeenCalled()
+        })
       })
     })
   })

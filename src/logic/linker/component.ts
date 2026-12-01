@@ -5,7 +5,7 @@ import { type IFetchComponent, isErrorWithMessage } from '@dcl/core-commons'
 import { Authenticator } from '@dcl/crypto'
 import { type AuthChain, AuthLinkType } from '@dcl/schemas'
 import { CatalystHttpError } from '../../util/CatalystHttpError'
-import type { ILinkerComponent, UploadFiles, UploadResult, ValidationResult } from './types'
+import type { ILinkerComponent, UploadFiles, UploadOptions, UploadResult, ValidationResult } from './types'
 import type { ISecretsComponent } from '../../adapters/secrets'
 
 // Catalyst deployments accept an optional 10-minute window plus the custom origin/timeout
@@ -71,9 +71,14 @@ export async function createLinkerComponent(components: {
    *
    * @param entityId - The entity ID
    * @param files - The files to upload (from multipart form data)
+   * @param options - Upload options
    * @returns Upload result
    */
-  async function uploadToCatalyst(entityId: string, files: UploadFiles): Promise<UploadResult> {
+  async function uploadToCatalyst(
+    entityId: string,
+    files: UploadFiles,
+    options: UploadOptions = {}
+  ): Promise<UploadResult> {
     try {
       // Get secret and create wallet
       const secretString = await secrets.getSecret(awsSecretId)
@@ -84,27 +89,22 @@ export async function createLinkerComponent(components: {
       const sig = await wallet.signMessage(entityId)
       const authChain = Authenticator.createSimpleAuthChain(entityId, wallet.address.toString(), sig)
 
-      // The multipart field names are the content hashes (the entity file is keyed by entityId).
-      const filesMap = new Map<string, Uint8Array>()
-      for (const [filename, file] of Object.entries(files)) {
-        filesMap.set(filename, file.value)
-      }
-      logger.debug('Prepared files for deployment', { fileCount: filesMap.size })
+      logger.info('Uploading to Catalyst', { catalystDomain, entityId, partial: String(!!options.partial) })
 
-      logger.info('Uploading to Catalyst', { catalystDomain, entityId })
-
-      // `deploy` returns the raw fetch Response and does not throw on HTTP errors,
-      // so we inspect the status ourselves.
-      const response = (await contentClient.deploy(
-        { entityId, files: filesMap, authChain },
-        { headers: UPLOAD_HEADERS, timeout: UPLOAD_TIMEOUT_MS }
-      )) as Response
+      const response = options.partial
+        ? await postPartialBatch(entityId, files, authChain)
+        : await deployEntity(entityId, files, authChain)
 
       if (!response.ok) {
         const rawResponse = await response.text()
         const httpError = CatalystHttpError.fromResponse(response.status, rawResponse)
         logger.error('Catalyst upload failed', { status: response.status, response: rawResponse })
-        return { success: false, status: httpError.status, error: httpError.message }
+        return {
+          success: false,
+          status: httpError.status,
+          error: httpError.message,
+          retryAfter: response.headers?.get('retry-after') ?? undefined
+        }
       }
 
       // The deploy succeeded (2xx). Parse the JSON body when present, but don't fail a
@@ -118,9 +118,9 @@ export async function createLinkerComponent(components: {
           ret = rawBody
         }
       }
-      logger.info('Catalyst post response', { response: JSON.stringify(ret) })
+      logger.info('Catalyst post response', { status: response.status, response: JSON.stringify(ret) })
 
-      return { success: true, response: ret }
+      return { success: true, status: response.status, response: ret }
     } catch (error) {
       const errorMessage = isErrorWithMessage(error) ? error.message : 'Unknown error'
       logger.error('Error uploading to Catalyst', { error: errorMessage })
@@ -135,8 +135,66 @@ export async function createLinkerComponent(components: {
     }
   }
 
+  async function deployEntity(entityId: string, files: UploadFiles, authChain: AuthChain): Promise<Response> {
+    // The multipart field names are the content hashes (the entity file is keyed by entityId).
+    const filesMap = new Map<string, Uint8Array>()
+    for (const [filename, file] of Object.entries(files)) {
+      filesMap.set(filename, file.value)
+    }
+    logger.debug('Prepared files for deployment', { fileCount: filesMap.size })
+
+    // `deploy` returns the raw fetch Response and does not throw on HTTP errors,
+    // so the caller inspects the status.
+    return (await contentClient.deploy(
+      { entityId, files: filesMap, authChain },
+      { headers: UPLOAD_HEADERS, timeout: UPLOAD_TIMEOUT_MS }
+    )) as Response
+  }
+
+  // Forwards exactly the files of one batch; the client drives batching and resumption.
+  async function postPartialBatch(entityId: string, files: UploadFiles, authChain: AuthChain): Promise<Response> {
+    const form = new FormData()
+    form.append('entityId', entityId)
+    form.append('partial', 'true')
+    authChain.forEach((link, index) => {
+      form.append(`authChain[${index}][type]`, link.type)
+      form.append(`authChain[${index}][payload]`, link.payload)
+      form.append(`authChain[${index}][signature]`, link.signature ?? '')
+    })
+    for (const [hash, file] of Object.entries(files)) {
+      form.append(hash, new Blob([new Uint8Array(file.value)]), hash)
+    }
+    logger.debug('Prepared partial deployment batch', { fileCount: Object.keys(files).length })
+
+    return fetcher.fetch(`https://${catalystDomain}/content/entities?partial=true`, {
+      method: 'POST',
+      body: form,
+      headers: UPLOAD_HEADERS,
+      timeout: UPLOAD_TIMEOUT_MS
+    })
+  }
+
+  /**
+   * Reads the entity file of a partial deployment staged on the Catalyst
+   *
+   * @param entityId - The entity ID
+   * @returns The entity file contents, or undefined when the Catalyst doesn't have it
+   */
+  async function getStagedEntityFile(entityId: string): Promise<string | undefined> {
+    const response = await fetcher.fetch(`https://${catalystDomain}/content/contents/${encodeURIComponent(entityId)}`)
+    const body = await response.text()
+    if (response.status === 404) {
+      return undefined
+    }
+    if (!response.ok) {
+      throw new CatalystHttpError(response.status, `Could not read the staged entity file: ${body}`, body)
+    }
+    return body
+  }
+
   return {
     validateAuthChain,
-    uploadToCatalyst
+    uploadToCatalyst,
+    getStagedEntityFile
   }
 }
