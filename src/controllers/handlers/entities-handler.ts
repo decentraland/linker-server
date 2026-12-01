@@ -128,6 +128,9 @@ export async function entitiesHandler(
       // client instead of collapsing every upstream rejection into a 500.
       const status = toErrorStatus(uploadResult.status)
       const message = uploadResult.error ?? 'Upload failed'
+      if (status === 429) {
+        metrics.increment('linker_catalyst_throttled_counter', { partial: String(isPartial) })
+      }
       logger.warn('Catalyst rejected the entity upload', { status, error: message })
       metrics.increment('linker_entity_upload_counter', { status: 'error' })
       return {
@@ -159,6 +162,9 @@ export async function entitiesHandler(
 
     if (error instanceof CatalystHttpError) {
       logger.warn('Catalyst request failed in entity upload', { status: error.status, error: errorMessage })
+      if (error.status === 429) {
+        metrics.increment('linker_catalyst_throttled_counter', { partial: 'true' })
+      }
       metrics.increment('linker_entity_upload_counter', { status: 'error' })
       return {
         status: toErrorStatus(error.status),

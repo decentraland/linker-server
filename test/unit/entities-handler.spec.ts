@@ -426,6 +426,12 @@ describe('when calling the entities handler', () => {
             result = await callHandler(createEntityFields(entityId), files)
           })
 
+          it('should count the throttling as a regular upload', () => {
+            expect(mockMetrics.increment).toHaveBeenCalledWith('linker_catalyst_throttled_counter', {
+              partial: 'false'
+            })
+          })
+
           it('should respond with a 429 carrying the catalyst Retry-After header', () => {
             expect(result).toEqual({
               status: 429,

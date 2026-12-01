@@ -12,9 +12,9 @@ import type { ISecretsComponent } from '../../adapters/secrets'
 
 // Catalyst deployments accept an optional 10-minute window plus the custom origin/timeout
 // headers the linker has always sent.
-const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000
+const DEFAULT_UPLOAD_TIMEOUT_MS = 10 * 60 * 1000
 const UPLOAD_HEADERS = Object.freeze({ 'x-upload-origin': 'dcl_linker', 'X-Extend-CF-Timeout': '600' })
-const STAGED_ENTITY_TIMEOUT_MS = 30 * 1000
+const DEFAULT_STAGED_ENTITY_TIMEOUT_MS = 30 * 1000
 // Error bodies are only used for their message, so anything past this is cut off.
 const MAX_ERROR_TEXT_BYTES = 64 * 1024
 // A 202 lists every missing hash, which can't outgrow the entity file listing them.
@@ -109,10 +109,14 @@ export async function createLinkerComponent(components: {
   const { config, logs, secrets, fetcher } = components
   const logger = logs.getLogger('linker-component')
 
-  const [catalystDomain, awsSecretId] = await Promise.all([
+  const [catalystDomain, awsSecretId, uploadTimeoutMs, stagedEntityTimeoutMs] = await Promise.all([
     config.requireString('CATALYST_DOMAIN'),
-    config.requireString('AWS_SECRET_ID')
+    config.requireString('AWS_SECRET_ID'),
+    config.getNumber('CATALYST_UPLOAD_TIMEOUT_MS'),
+    config.getNumber('CATALYST_STAGED_ENTITY_TIMEOUT_MS')
   ])
+  const uploadTimeout = uploadTimeoutMs || DEFAULT_UPLOAD_TIMEOUT_MS
+  const stagedEntityTimeout = stagedEntityTimeoutMs || DEFAULT_STAGED_ENTITY_TIMEOUT_MS
 
   const contentClient = createContentClient({ url: `https://${catalystDomain}/content`, fetcher })
 
@@ -168,7 +172,7 @@ export async function createLinkerComponent(components: {
       logger.info('Uploading to Catalyst', { catalystDomain, entityId, partial: String(!!options.partial) })
 
       const action = options.partial ? 'uploading a partial deployment batch' : 'uploading the deployment'
-      const { status, body, retryAfter } = await withDeadline(UPLOAD_TIMEOUT_MS, action, async (abortController) => {
+      const { status, body, retryAfter } = await withDeadline(uploadTimeout, action, async (abortController) => {
         const response = options.partial
           ? await postPartialBatch(entityId, files, authChain, abortController)
           : await deployEntity(entityId, files, authChain, abortController)
@@ -201,6 +205,10 @@ export async function createLinkerComponent(components: {
     } catch (error) {
       const errorMessage = isErrorWithMessage(error) ? error.message : 'Unknown error'
       logger.error('Error uploading to Catalyst', { error: errorMessage })
+
+      if (error instanceof CatalystHttpError) {
+        return { success: false, status: error.status, error: error.message, retryAfter: error.retryAfter }
+      }
 
       // Convert known Catalyst error message into a structured HttpError
       const parsed = CatalystHttpError.fromUnknown(error)
@@ -271,7 +279,7 @@ export async function createLinkerComponent(components: {
     if (!isValidEntityId(entityId)) {
       throw new InvalidEntityIdError(entityId)
     }
-    return withDeadline(STAGED_ENTITY_TIMEOUT_MS, 'reading the staged entity file', async (abortController) => {
+    return withDeadline(stagedEntityTimeout, 'reading the staged entity file', async (abortController) => {
       const response = await fetcher.fetch(`https://${catalystDomain}/content/contents/${entityId}`, {
         abortController
       })

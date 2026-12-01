@@ -1,7 +1,9 @@
+import http from 'http'
 import { createContentClient } from 'dcl-catalyst-client'
 import type { IConfigComponent, ILoggerComponent } from '@well-known-components/interfaces'
 import type { IFetchComponent } from '@dcl/core-commons'
 import { Authenticator } from '@dcl/crypto'
+import { createFetchComponent } from '@dcl/fetch-component'
 import { AuthLinkType } from '@dcl/schemas'
 import type { AuthChain } from '@dcl/schemas'
 import { EntityFileTooLargeError, InvalidEntityIdError, createLinkerComponent } from '../../src/logic/linker'
@@ -10,6 +12,7 @@ import { createFetcherMockedComponent } from '../mocks/fetcher-component-mock'
 import { createLogsMockedComponent } from '../mocks/logger-component-mock'
 import type { ISecretsComponent } from '../../src/adapters/secrets'
 import type { ILinkerComponent, UploadFiles, UploadResult } from '../../src/logic/linker'
+import type { AddressInfo, Socket } from 'net'
 
 jest.mock('@dcl/crypto', () => ({
   Authenticator: {
@@ -609,6 +612,81 @@ describe('when using the linker component', () => {
 
       it('should cancel the response body instead of reading it', () => {
         expect(cancel).toHaveBeenCalled()
+      })
+    })
+  })
+  describe('when the catalyst stalls after sending the response headers', () => {
+    let server: http.Server
+    let sockets: Set<Socket>
+    let stalledPaths: string[]
+
+    beforeEach(async () => {
+      sockets = new Set()
+      stalledPaths = []
+      server = http.createServer((req, res) => {
+        stalledPaths.push(req.url ?? '')
+        req.resume()
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{')
+      })
+      server.on('connection', (socket) => sockets.add(socket))
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const { port } = server.address() as AddressInfo
+      const realFetcher = createFetchComponent()
+      mockFetcher.fetch.mockImplementation((url, init) =>
+        realFetcher.fetch(String(url).replace(`https://${TEST_CATALYST_DOMAIN}`, `http://127.0.0.1:${port}`), init)
+      )
+      mockConfig.requireString.mockResolvedValueOnce(TEST_CATALYST_DOMAIN)
+      mockConfig.requireString.mockResolvedValueOnce(TEST_SECRET_ID)
+      mockConfig.getNumber.mockResolvedValue(100)
+      mockSecrets.getSecret.mockResolvedValue(JSON.stringify({ private_key: TEST_PRIVATE_KEY }))
+      ;(Authenticator.createSimpleAuthChain as jest.Mock).mockReturnValue([
+        { type: AuthLinkType.SIGNER, payload: '0xWalletAddress', signature: '' }
+      ])
+      component = await createLinkerComponent({
+        config: mockConfig,
+        logs: mockLogs,
+        secrets: mockSecrets,
+        fetcher: mockFetcher
+      })
+    })
+
+    afterEach(async () => {
+      sockets.forEach((socket) => socket.destroy())
+      await new Promise((resolve) => server.close(resolve))
+    })
+
+    describe('and the linker reads a staged entity file', () => {
+      let error: unknown
+
+      beforeEach(async () => {
+        error = await component
+          .getStagedEntityFile('bafkreigdfc4cwbn3ckoxfdsvy7tskh5gizspwbqwr5qkl7w2rf6glvjaoq')
+          .catch((e: unknown) => e)
+      })
+
+      it('should give up at the configured deadline with a 504', () => {
+        expect(error).toMatchObject({ status: 504, message: 'The Catalyst timed out reading the staged entity file' })
+      })
+    })
+
+    describe('and the linker forwards a partial deployment batch', () => {
+      let result: UploadResult
+
+      beforeEach(async () => {
+        result = await component.uploadToCatalyst(
+          'bafkreiexample',
+          { bafkreiexample: { fieldname: 'bafkreiexample', value: Buffer.from('entity content') } },
+          { partial: true }
+        )
+      })
+
+      it('should give up at the configured deadline with a 504', () => {
+        expect(result).toEqual({
+          success: false,
+          status: 504,
+          error: 'The Catalyst timed out uploading a partial deployment batch'
+        })
       })
     })
   })

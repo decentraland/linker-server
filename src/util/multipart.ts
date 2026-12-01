@@ -35,6 +35,54 @@ export interface MultipartOptions {
   limits?: Limits
   /** Max bytes across all files of a request; busboy only bounds each file. */
   maxTotalFileSize?: number
+  /** Bytes shared by every request of the route; a request that doesn't fit gets a 503. */
+  inFlightBudget?: InFlightBudget
+}
+
+/**
+ * A byte budget shared by concurrent requests.
+ */
+export interface InFlightBudget {
+  /** Reserves bytes, returning false when they don't fit. */
+  tryReserve(bytes: number): boolean
+  release(bytes: number): void
+  /** Bytes still free. */
+  available(): number
+}
+
+/**
+ * Creates a byte budget shared by concurrent requests.
+ *
+ * @param maxBytes - Total bytes the requests may hold at once
+ * @returns The budget
+ */
+export function createInFlightBudget(maxBytes: number): InFlightBudget {
+  let used = 0
+  return {
+    tryReserve(bytes) {
+      if (used + bytes > maxBytes) return false
+      used += bytes
+      return true
+    },
+    release(bytes) {
+      used = Math.max(0, used - bytes)
+    },
+    available() {
+      return maxBytes - used
+    }
+  }
+}
+
+const BUSY_RETRY_AFTER_SECONDS = '10'
+
+class UploadBudgetExceededError extends Error {}
+
+function busyResponse(): IHttpServerComponent.IResponse {
+  return {
+    status: 503,
+    headers: { 'Retry-After': BUSY_RETRY_AFTER_SECONDS },
+    body: { error: 'Service unavailable', message: 'Too many uploads in progress, retry later' }
+  }
 }
 
 /**
@@ -54,6 +102,34 @@ export function multipartParserWrapper<U, Ctx extends FormDataContext<U>, T exte
     if (!ctx.request.body) {
       throw new InvalidRequestError('Missing multipart request body')
     }
+
+    // Shed a request that declares more than the budget has free before reading any of it.
+    const { inFlightBudget } = options
+    const declaredLength = Number(ctx.request.headers.get('content-length'))
+    if (inFlightBudget && declaredLength > inFlightBudget.available()) {
+      return busyResponse() as T
+    }
+    let reserved = 0
+    try {
+      return await parseAndHandle(ctx, (bytes) => {
+        if (!inFlightBudget) return true
+        if (!inFlightBudget.tryReserve(bytes)) return false
+        reserved += bytes
+        return true
+      })
+    } catch (error) {
+      if (error instanceof UploadBudgetExceededError) return busyResponse() as T
+      throw error
+    } finally {
+      inFlightBudget?.release(reserved)
+    }
+  }
+
+  async function parseAndHandle(
+    ctx: IHttpServerComponent.DefaultContext<U>,
+    reserve: (bytes: number) => boolean
+  ): Promise<T> {
+    const body = ctx.request.body as ReadableStream
 
     let formDataParser: ReturnType<typeof busboy>
     try {
@@ -95,16 +171,30 @@ export function multipartParserWrapper<U, Ctx extends FormDataContext<U>, T exte
       fields[name] = { fieldname: name, value, ...info }
     })
 
+    // Ends the upload without reading the rest of the body.
+    let stopped = false
+    const stopReading = (error: Error) => {
+      if (stopped) return
+      stopped = true
+      // Pausing (not destroying) stops pulling from the request body; destroying a source whose
+      // web stream already closed throws.
+      source.unpipe(formDataParser)
+      source.pause()
+      rejectFinished(error)
+    }
+
     let totalFileSize = 0
     formDataParser.on('file', function (name, stream, info) {
       const chunks: Buffer[] = []
       stream.on('data', (data: Buffer) => {
+        if (stopped) return
         totalFileSize += data.length
         if (options.maxTotalFileSize !== undefined && totalFileSize > options.maxTotalFileSize) {
-          // Keep draining the body but stop buffering it, dropping the files already parsed too.
-          flagLimit('The upload exceeds the maximum total size')
-          chunks.length = 0
-          for (const parsed of Object.keys(files)) delete files[parsed]
+          stopReading(new InvalidRequestError('The upload exceeds the maximum total size'))
+          return
+        }
+        if (!reserve(data.length)) {
+          stopReading(new UploadBudgetExceededError())
           return
         }
         chunks.push(data)
@@ -114,13 +204,13 @@ export function multipartParserWrapper<U, Ctx extends FormDataContext<U>, T exte
       // Surface file-stream errors so the parse rejects instead of silently dropping the file.
       stream.on('error', (err) => rejectFinished(err))
       stream.on('end', () => {
-        if (limitError) return
+        if (stopped) return
         files[name] = { ...info, fieldname: name, value: Buffer.concat(chunks) }
       })
     })
 
     // Adapt the native WHATWG request body into a Node stream so busboy can consume it.
-    const source = Readable.fromWeb(ctx.request.body as Parameters<typeof Readable.fromWeb>[0])
+    const source = Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0])
     // `pipe` does NOT forward source errors to the destination, so handle them explicitly:
     // without this, a client aborting mid-upload leaves the source 'error' unhandled (the
     // process runs with --abort-on-uncaught-exception) and busboy never emits 'finish'/'error',

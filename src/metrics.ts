@@ -15,6 +15,11 @@ export const metricDeclarations = {
     help: 'Count entity upload requests',
     type: IMetricsComponent.CounterType,
     labelNames: ['status']
+  },
+  linker_catalyst_throttled_counter: {
+    help: 'Count catalyst 429s; all linker users share the catalyst quotas of one wallet and IP',
+    type: IMetricsComponent.CounterType,
+    labelNames: ['partial']
   }
 }
 
