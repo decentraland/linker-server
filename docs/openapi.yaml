@@ -135,14 +135,24 @@ paths:
         Validates authorization and uploads an entity to the Catalyst.
         Requires a valid auth chain and authorization for all parcels in the entity.
 
-        The entity file must hash to `entityId`.
+        The entity id must be a content hash, and the entity file (at most 10 MiB) must hash to it.
 
-        With `partial=true`, the request is one batch of a partial (multi-request) deployment: its files are
-        re-signed with the linker wallet and forwarded to the Catalyst. Only the first batch must include the
-        entity file; later batches are checked against the entity staged on the Catalyst.
+        With `partial=true`, the request is one batch of a partial (multi-request) deployment: it is re-signed
+        with the linker wallet and forwarded to the Catalyst. Partial deployments need a CIDv1 entity id. Only
+        the first batch must include the entity file; later batches are checked against the entity staged on
+        the Catalyst.
 
-        Catalyst rejections are passed through with their status (e.g. 400, 404, 409, 429, 503) and, when
+        Catalyst rejections (e.g. 400, 404, 408, 413, 429, 503) are passed through with their status and, when
         present, their `Retry-After` header.
+      parameters:
+        - name: partial
+          in: query
+          required: false
+          description: Sent by clients alongside the `partial` form field; must match it.
+          schema:
+            type: string
+            enum:
+              - 'true'
       requestBody:
         required: true
         content:
@@ -166,7 +176,14 @@ paths:
                   description: Marks the request as one batch of a partial deployment. Any other value is rejected.
       responses:
         '200':
-          description: Entity uploaded successfully
+          description: Entity deployed (or already deployed)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  creationTimestamp:
+                    type: number
         '202':
           description: Partial deployment batch staged; content is still missing
           content:
@@ -180,7 +197,7 @@ paths:
                       type: string
                     description: Content hashes the Catalyst still needs
         '400':
-          description: Missing required fields, or rejected by the Catalyst
+          description: Invalid request (missing fields, invalid entity id or file, upload limits), or rejected by the Catalyst
         '403':
           description: Authorization failed
           content:
@@ -196,13 +213,25 @@ paths:
           description: Throttled by the Catalyst
           headers:
             Retry-After:
-              description: Seconds to wait before retrying, as sent by the Catalyst
-              schema:
-                type: string
+              $ref: '#/components/headers/RetryAfter'
         '500':
           description: Internal server error
+        '502':
+          description: The Catalyst could not be reached
+        '503':
+          description: The Catalyst is temporarily unavailable
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+        '504':
+          description: The Catalyst timed out
 
 components:
+  headers:
+    RetryAfter:
+      description: Seconds to wait before retrying, passed through from the Catalyst on any rejection that sets it
+      schema:
+        type: string
   securitySchemes:
     SignedFetch:
       type: apiKey

@@ -4,7 +4,7 @@ import type { IFetchComponent } from '@dcl/core-commons'
 import { Authenticator } from '@dcl/crypto'
 import { AuthLinkType } from '@dcl/schemas'
 import type { AuthChain } from '@dcl/schemas'
-import { createLinkerComponent } from '../../src/logic/linker'
+import { EntityFileTooLargeError, InvalidEntityIdError, createLinkerComponent } from '../../src/logic/linker'
 import { createConfigMockedComponent } from '../mocks/config-component-mock'
 import { createFetcherMockedComponent } from '../mocks/fetcher-component-mock'
 import { createLogsMockedComponent } from '../mocks/logger-component-mock'
@@ -143,10 +143,7 @@ describe('when using the linker component', () => {
 
       beforeEach(() => {
         catalystResponse = { createdAt: Date.now() }
-        deployMock.mockResolvedValueOnce({
-          ok: true,
-          text: jest.fn().mockResolvedValue(JSON.stringify(catalystResponse))
-        })
+        deployMock.mockResolvedValueOnce(new Response(JSON.stringify(catalystResponse), { status: 200 }))
       })
 
       it('should return success true with the catalyst response', async () => {
@@ -163,18 +160,12 @@ describe('when using the linker component', () => {
         })
       })
 
-      it('should deploy with the entity files and the custom upload headers/timeout', async () => {
+      it('should deploy with the entity files, the custom upload headers and an abort controller for the deadline', async () => {
         await component.uploadToCatalyst(entityId, files)
-        expect(deployMock).toHaveBeenCalledWith(
-          expect.objectContaining({ entityId, files: expect.any(Map) }),
-          expect.objectContaining({
-            headers: {
-              'x-upload-origin': 'dcl_linker',
-              'X-Extend-CF-Timeout': '600'
-            },
-            timeout: 10 * 60 * 1000
-          })
-        )
+        expect(deployMock).toHaveBeenCalledWith(expect.objectContaining({ entityId, files: expect.any(Map) }), {
+          headers: { 'x-upload-origin': 'dcl_linker', 'X-Extend-CF-Timeout': '600' },
+          abortController: expect.any(AbortController)
+        })
       })
 
       it('should get the secret with the configured secret ID', async () => {
@@ -185,7 +176,7 @@ describe('when using the linker component', () => {
 
     describe('and the upload succeeds with an empty response body', () => {
       beforeEach(() => {
-        deployMock.mockResolvedValueOnce({ ok: true, text: jest.fn().mockResolvedValue('') })
+        deployMock.mockResolvedValueOnce(new Response(null, { status: 200 }))
       })
 
       it('should still report success rather than failing on the empty body', async () => {
@@ -196,31 +187,74 @@ describe('when using the linker component', () => {
 
     describe('and the upload fails with a catalyst error response', () => {
       beforeEach(() => {
-        deployMock.mockResolvedValueOnce({
-          ok: false,
-          status: 400,
-          text: jest
-            .fn()
-            .mockResolvedValue('{"statusCode":400,"error":"Bad Request","message":"Entity already exists"}')
-        })
+        deployMock.mockResolvedValueOnce(
+          new Response('{"statusCode":400,"error":"Bad Request","message":"Entity already exists"}', { status: 400 })
+        )
       })
 
-      it('should return success false with the error message and status', async () => {
+      it('should return success false with the catalyst message and status', async () => {
         const result = await component.uploadToCatalyst(entityId, files)
-        expect(result.success).toBe(false)
-        expect(result.status).toBe(400)
-        expect(result.error).toBeDefined()
+        expect(result).toEqual({ success: false, status: 400, error: 'Entity already exists' })
+      })
+    })
+
+    describe('and the catalyst error body only has an error field', () => {
+      beforeEach(() => {
+        deployMock.mockResolvedValueOnce(new Response('{"error":"Payload too large"}', { status: 413 }))
+      })
+
+      it('should use the error field as the message', async () => {
+        const result = await component.uploadToCatalyst(entityId, files)
+        expect(result).toEqual({ success: false, status: 413, error: 'Payload too large' })
+      })
+    })
+
+    describe('and the catalyst error body is very large', () => {
+      beforeEach(() => {
+        deployMock.mockResolvedValueOnce(new Response('x'.repeat(1024 * 1024), { status: 502 }))
+      })
+
+      it('should only keep the first 64 KiB of it', async () => {
+        const result = await component.uploadToCatalyst(entityId, files)
+        expect(result.error?.length).toBe(64 * 1024)
+      })
+    })
+
+    describe('and the catalyst stalls while sending the response body', () => {
+      let resultPromise: Promise<UploadResult>
+
+      beforeEach(async () => {
+        jest.useFakeTimers()
+        deployMock.mockImplementationOnce(async (_data: unknown, options: { abortController: AbortController }) => {
+          const body = new ReadableStream({
+            start(controller) {
+              options.abortController.signal.addEventListener('abort', () => controller.error(new Error('aborted')))
+            }
+          })
+          return new Response(body, { status: 200 })
+        })
+        resultPromise = component.uploadToCatalyst(entityId, files)
+        await jest.advanceTimersByTimeAsync(10 * 60 * 1000)
+      })
+
+      afterEach(() => {
+        jest.useRealTimers()
+      })
+
+      it('should give up at the upload deadline with a 504', async () => {
+        expect(await resultPromise).toEqual({
+          success: false,
+          status: 504,
+          error: 'The Catalyst timed out uploading the deployment'
+        })
       })
     })
 
     describe('and the catalyst rejects the upload with a Retry-After header', () => {
       beforeEach(() => {
-        deployMock.mockResolvedValueOnce({
-          ok: false,
-          status: 429,
-          headers: new Headers({ 'retry-after': '30' }),
-          text: jest.fn().mockResolvedValue('{"errors":["Too many uploads"]}')
-        })
+        deployMock.mockResolvedValueOnce(
+          new Response('{"errors":["Too many uploads"]}', { status: 429, headers: { 'retry-after': '30' } })
+        )
       })
 
       it('should return the status, the catalyst message and the Retry-After value', async () => {
@@ -257,7 +291,7 @@ describe('when using the linker component', () => {
             expect.objectContaining({
               method: 'POST',
               headers: { 'x-upload-origin': 'dcl_linker', 'X-Extend-CF-Timeout': '600' },
-              timeout: 10 * 60 * 1000
+              abortController: expect.any(AbortController)
             })
           )
         })
@@ -321,8 +355,12 @@ describe('when using the linker component', () => {
           result = await component.uploadToCatalyst(entityId, files, { partial: true })
         })
 
-        it('should return success false with the network error', () => {
-          expect(result).toEqual({ success: false, error: 'socket hang up' })
+        it('should return a 502 naming the network error', () => {
+          expect(result).toEqual({
+            success: false,
+            status: 502,
+            error: 'Could not reach the Catalyst uploading a partial deployment batch: socket hang up'
+          })
         })
       })
     })
@@ -367,82 +405,178 @@ describe('when using the linker component', () => {
         expect(Buffer.from(result ?? []).toString()).toBe('{"pointers":["0,0"]}')
       })
 
-      it('should read it from the catalyst contents endpoint with a timeout', () => {
+      it('should read it from the catalyst contents endpoint with an abort controller for the deadline', () => {
         expect(mockFetcher.fetch).toHaveBeenCalledWith(
           `https://${TEST_CATALYST_DOMAIN}/content/contents/${stagedEntityId}`,
-          { timeout: 30 * 1000 }
+          { abortController: expect.any(AbortController) }
         )
       })
     })
 
     describe('and the entity id is not a content hash', () => {
-      it('should reject without requesting the catalyst', async () => {
-        await expect(component.getStagedEntityFile('../../status')).rejects.toThrow(
-          'The entity id is not a valid content hash'
-        )
+      let error: unknown
+
+      beforeEach(async () => {
+        error = await component.getStagedEntityFile('../../status').catch((e: unknown) => e)
+      })
+
+      it('should reject with an invalid entity id error', () => {
+        expect(error).toBeInstanceOf(InvalidEntityIdError)
+      })
+
+      it('should not request the catalyst', () => {
+        expect(mockFetcher.fetch).not.toHaveBeenCalled()
       })
     })
 
     describe('and the catalyst does not have the file', () => {
       let result: Uint8Array | undefined
+      let cancel: jest.Mock
 
       beforeEach(async () => {
-        mockFetcher.fetch.mockResolvedValueOnce(new Response('Not found', { status: 404 }))
+        cancel = jest.fn()
+        mockFetcher.fetch.mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status: 404 }))
         result = await component.getStagedEntityFile(stagedEntityId)
       })
 
       it('should return undefined', () => {
         expect(result).toBeUndefined()
       })
+
+      it('should cancel the response body', () => {
+        expect(cancel).toHaveBeenCalled()
+      })
     })
 
     describe('and the file declares a size above the entity file cap', () => {
-      let response: Response
+      let error: unknown
+      let cancel: jest.Mock
 
-      beforeEach(() => {
-        response = new Response('x', { status: 200, headers: { 'content-length': String(10 * 1024 * 1024 + 1) } })
-        mockFetcher.fetch.mockResolvedValueOnce(response)
+      beforeEach(async () => {
+        cancel = jest.fn()
+        mockFetcher.fetch.mockResolvedValueOnce(
+          new Response(new ReadableStream({ cancel }), {
+            status: 200,
+            headers: { 'content-length': String(10 * 1024 * 1024 + 1) }
+          })
+        )
+        error = await component.getStagedEntityFile(stagedEntityId).catch((e: unknown) => e)
       })
 
-      it('should reject the entity id as not naming an entity file', async () => {
-        await expect(component.getStagedEntityFile(stagedEntityId)).rejects.toThrow(
-          'The entity id does not name an entity file'
-        )
+      it('should reject with an entity file too large error', () => {
+        expect(error).toBeInstanceOf(EntityFileTooLargeError)
+      })
+
+      it('should cancel the response body without reading it', () => {
+        expect(cancel).toHaveBeenCalled()
       })
     })
 
     describe('and the file streams past the entity file cap', () => {
-      beforeEach(() => {
+      let error: unknown
+      let pulls: number
+
+      beforeEach(async () => {
+        pulls = 0
         const chunk = new Uint8Array(1024 * 1024)
-        let sent = 0
         const body = new ReadableStream<Uint8Array>({
           pull(controller) {
-            sent++
+            pulls++
             controller.enqueue(chunk)
-            if (sent > 20) controller.close()
           }
         })
         mockFetcher.fetch.mockResolvedValueOnce(new Response(body, { status: 200 }))
+        error = await component.getStagedEntityFile(stagedEntityId).catch((e: unknown) => e)
       })
 
-      it('should stop reading and reject the entity id as not naming an entity file', async () => {
-        await expect(component.getStagedEntityFile(stagedEntityId)).rejects.toThrow(
-          'The entity id does not name an entity file'
-        )
+      it('should reject with an entity file too large error', () => {
+        expect(error).toBeInstanceOf(EntityFileTooLargeError)
+      })
+
+      it('should stop reading right after the cap', () => {
+        expect(pulls).toBeLessThanOrEqual(13)
+      })
+    })
+
+    describe('and the body fails partway', () => {
+      let error: unknown
+
+      beforeEach(async () => {
+        let pulled = false
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (pulled) {
+              controller.error(new Error('connection reset'))
+              return
+            }
+            pulled = true
+            controller.enqueue(new Uint8Array(8))
+          }
+        })
+        mockFetcher.fetch.mockResolvedValueOnce(new Response(body, { status: 200 }))
+        error = await component.getStagedEntityFile(stagedEntityId).catch((e: unknown) => e)
+      })
+
+      it('should reject with a 502 naming the failure', () => {
+        expect(error).toMatchObject({
+          status: 502,
+          message: 'Could not reach the Catalyst reading the staged entity file: connection reset'
+        })
+      })
+    })
+
+    describe('and the catalyst stalls while sending the body', () => {
+      let errorPromise: Promise<unknown>
+
+      beforeEach(async () => {
+        jest.useFakeTimers()
+        mockFetcher.fetch.mockImplementationOnce(async (_url, init) => {
+          const body = new ReadableStream({
+            start(controller) {
+              init?.abortController?.signal.addEventListener('abort', () => controller.error(new Error('aborted')))
+            }
+          })
+          return new Response(body, { status: 200 })
+        })
+        errorPromise = component.getStagedEntityFile(stagedEntityId).catch((e: unknown) => e)
+        await jest.advanceTimersByTimeAsync(30 * 1000)
+      })
+
+      afterEach(() => {
+        jest.useRealTimers()
+      })
+
+      it('should give up at the deadline with a 504', async () => {
+        expect(await errorPromise).toMatchObject({
+          status: 504,
+          message: 'The Catalyst timed out reading the staged entity file'
+        })
       })
     })
 
     describe('and the catalyst fails with a Retry-After header', () => {
-      beforeEach(() => {
-        mockFetcher.fetch.mockResolvedValueOnce(new Response('boom', { status: 503, headers: { 'retry-after': '15' } }))
+      let error: unknown
+      let cancel: jest.Mock
+
+      beforeEach(async () => {
+        cancel = jest.fn()
+        mockFetcher.fetch.mockResolvedValueOnce(
+          new Response(new ReadableStream({ cancel }), { status: 503, headers: { 'retry-after': '15' } })
+        )
+        error = await component.getStagedEntityFile(stagedEntityId).catch((e: unknown) => e)
       })
 
-      it('should throw an error carrying the catalyst status and Retry-After without the raw body in its message', async () => {
-        await expect(component.getStagedEntityFile(stagedEntityId)).rejects.toMatchObject({
+      it('should reject with the catalyst status and Retry-After and no raw body', () => {
+        expect(error).toMatchObject({
           status: 503,
           retryAfter: '15',
+          rawResponse: undefined,
           message: 'The Catalyst could not serve the staged entity file (status 503)'
         })
+      })
+
+      it('should cancel the response body instead of reading it', () => {
+        expect(cancel).toHaveBeenCalled()
       })
     })
   })

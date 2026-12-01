@@ -10,7 +10,9 @@ import type { GlobalContext } from '../types'
 // Generous-but-finite defaults so a malicious/oversized upload can't exhaust memory
 // (the endpoint buffers files in memory). Tune via env to match the catalyst's own limits.
 const DEFAULT_MAX_UPLOAD_FILE_SIZE_BYTES = 100 * 1024 * 1024 // 100 MB per file
-const DEFAULT_MAX_UPLOAD_FILE_COUNT = 500
+// Requests above ~200 MB are cut by the infrastructure in front of the catalysts anyway.
+const DEFAULT_MAX_UPLOAD_TOTAL_SIZE_BYTES = 256 * 1024 * 1024
+const DEFAULT_MAX_UPLOAD_FILE_COUNT = 3000 // the catalyst's own limit
 const DEFAULT_MAX_UPLOAD_FIELD_COUNT = 100
 const DEFAULT_MAX_UPLOAD_FIELD_SIZE_BYTES = 100 * 1024 // 100 KB per field (auth-chain fields are small)
 
@@ -47,7 +49,11 @@ export async function setupRouter(context: GlobalContext): Promise<Router<Global
 
   // Content endpoints
   router.get('/content/available-content', availableContentHandler)
-  router.post('/content/entities', multipartParserWrapper(entitiesHandler, { limits: uploadLimits }))
+  const maxTotalFileSize = await positiveNumberOrDefault(
+    'MAX_UPLOAD_TOTAL_SIZE_BYTES',
+    DEFAULT_MAX_UPLOAD_TOTAL_SIZE_BYTES
+  )
+  router.post('/content/entities', multipartParserWrapper(entitiesHandler, { limits: uploadLimits, maxTotalFileSize }))
 
   return router
 }

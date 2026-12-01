@@ -1,7 +1,8 @@
 import type { ILoggerComponent, IMetricsComponent } from '@well-known-components/interfaces'
 import type { IHttpServerComponent } from '@dcl/core-commons'
-import { hashV1 } from '@dcl/hashing'
+import { hashV0, hashV1 } from '@dcl/hashing'
 import { entitiesHandler } from '../../src/controllers/handlers/entities-handler'
+import { EntityFileTooLargeError } from '../../src/logic/linker'
 import { CatalystHttpError } from '../../src/util/CatalystHttpError'
 import { createAuthorizationsMockedComponent } from '../mocks/authorizations-component-mock'
 import { createLinkerMockedComponent } from '../mocks/linker-component-mock'
@@ -51,7 +52,11 @@ describe('when calling the entities handler', () => {
   let mockLinker: jest.Mocked<ILinkerComponent>
   let result: IHttpServerComponent.IResponse
 
-  function callHandler(fields: Fields, files: Files, url?: URL): Promise<IHttpServerComponent.IResponse> {
+  function callHandler(
+    fields: Fields,
+    files: Files,
+    url: URL = new URL('http://linker/content/entities')
+  ): Promise<IHttpServerComponent.IResponse> {
     return entitiesHandler({
       url,
       formData: { fields, files },
@@ -166,7 +171,7 @@ describe('when calling the entities handler', () => {
       it('should respond with a 400 and an invalid entity id error', () => {
         expect(result).toEqual({
           status: 400,
-          body: { error: 'Bad request', message: 'The entity id is not a valid content hash' }
+          body: { error: 'Bad request', message: "The entity id '../not-a-hash' is not a valid content hash" }
         })
       })
 
@@ -215,6 +220,28 @@ describe('when calling the entities handler', () => {
 
         it('should respond with a 400 and a missing entity file error', () => {
           expect(result).toEqual({ status: 400, body: { error: 'Bad request', message: 'Missing entity file' } })
+        })
+      })
+
+      describe('and the entity file is larger than the catalyst entity file limit', () => {
+        beforeEach(async () => {
+          result = await callHandler(createEntityFields(entityId), {
+            [entityId]: { fieldname: entityId, value: Buffer.alloc(10 * 1024 * 1024 + 1) }
+          })
+        })
+
+        it('should respond with a 400 naming the limit', () => {
+          expect(result).toEqual({
+            status: 400,
+            body: { error: 'Bad request', message: 'The entity file exceeds the 10 MiB entity file limit' }
+          })
+        })
+
+        it('should not check parcel access or upload to the catalyst', () => {
+          expect({
+            parcelAccess: mockAuthorizations.checkParcelAccess.mock.calls.length,
+            upload: mockLinker.uploadToCatalyst.mock.calls.length
+          }).toEqual({ parcelAccess: 0, upload: 0 })
         })
       })
 
@@ -408,6 +435,17 @@ describe('when calling the entities handler', () => {
           })
         })
 
+        describe('and the catalyst answers a regular deployment with a 202', () => {
+          beforeEach(async () => {
+            mockLinker.uploadToCatalyst.mockResolvedValueOnce({ success: true, status: 202, response: { missing: [] } })
+            result = await callHandler(createEntityFields(entityId), files)
+          })
+
+          it('should respond with a 200, as only partial batches can be staged', () => {
+            expect(result.status).toBe(200)
+          })
+        })
+
         describe('and the upload is successful', () => {
           beforeEach(async () => {
             mockLinker.uploadToCatalyst.mockResolvedValueOnce({
@@ -460,6 +498,32 @@ describe('when calling the entities handler', () => {
           expect(result).toEqual({
             status: 400,
             body: { error: 'Bad request', message: 'The partial query flag must match the partial form field' }
+          })
+        })
+
+        it('should not upload to the catalyst', () => {
+          expect(mockLinker.uploadToCatalyst).not.toHaveBeenCalled()
+        })
+      })
+
+      describe('and the request is a partial deployment batch for a CIDv0 entity id', () => {
+        beforeEach(async () => {
+          entityId = await hashV0(entityFile)
+          mockLinker.validateAuthChain.mockReset()
+          mockLinker.validateAuthChain.mockResolvedValueOnce({
+            ok: true,
+            signerAddress: '0xauthorized',
+            signedEntityId: entityId
+          })
+          result = await callHandler(createEntityFields(entityId, PARTIAL_FIELD), {
+            [entityId]: { fieldname: entityId, value: entityFile }
+          })
+        })
+
+        it('should respond with a 400 asking for a CIDv1 entity id', () => {
+          expect(result).toEqual({
+            status: 400,
+            body: { error: 'Bad request', message: 'Partial deployments require a CIDv1 entity id' }
           })
         })
 
@@ -623,6 +687,39 @@ describe('when calling the entities handler', () => {
 
             it('should not upload to the catalyst', () => {
               expect(mockLinker.uploadToCatalyst).not.toHaveBeenCalled()
+            })
+          })
+
+          describe('and the staged entity file is larger than the catalyst entity file limit', () => {
+            beforeEach(async () => {
+              mockLinker.getStagedEntityFile.mockRejectedValueOnce(new EntityFileTooLargeError(10 * 1024 * 1024))
+              result = await callHandler(fields, files)
+            })
+
+            it('should respond with a 400 naming the limit', () => {
+              expect(result).toEqual({
+                status: 400,
+                body: { error: 'Bad request', message: 'The entity file exceeds the 10 MiB entity file limit' }
+              })
+            })
+          })
+
+          describe('and reading the staged entity file times out', () => {
+            beforeEach(async () => {
+              mockLinker.getStagedEntityFile.mockRejectedValueOnce(
+                new CatalystHttpError(504, 'The Catalyst timed out reading the staged entity file')
+              )
+              result = await callHandler(fields, files)
+            })
+
+            it('should respond with a 504 so the client retries', () => {
+              expect(result).toEqual({
+                status: 504,
+                body: {
+                  error: 'Catalyst request failed',
+                  message: 'The Catalyst timed out reading the staged entity file'
+                }
+              })
             })
           })
 

@@ -33,6 +33,8 @@ export interface MultipartOptions {
   /** busboy size/count limits. The endpoint buffers files in memory, so a caller should always
    * pass bounds to avoid an unbounded-upload memory-exhaustion DoS. */
   limits?: Limits
+  /** Max bytes across all files of a request; busboy only bounds each file. */
+  maxTotalFileSize?: number
 }
 
 /**
@@ -93,9 +95,19 @@ export function multipartParserWrapper<U, Ctx extends FormDataContext<U>, T exte
       fields[name] = { fieldname: name, value, ...info }
     })
 
+    let totalFileSize = 0
     formDataParser.on('file', function (name, stream, info) {
       const chunks: Buffer[] = []
-      stream.on('data', (data) => chunks.push(data))
+      stream.on('data', (data: Buffer) => {
+        totalFileSize += data.length
+        if (options.maxTotalFileSize !== undefined && totalFileSize > options.maxTotalFileSize) {
+          // Keep draining the body but stop buffering it.
+          flagLimit('The upload exceeds the maximum total size')
+          chunks.length = 0
+          return
+        }
+        chunks.push(data)
+      })
       // A file exceeding `limits.fileSize` would otherwise be silently truncated; reject instead.
       stream.on('limit', () => flagLimit(`File "${name}" exceeds the maximum allowed size`))
       // Surface file-stream errors so the parse rejects instead of silently dropping the file.

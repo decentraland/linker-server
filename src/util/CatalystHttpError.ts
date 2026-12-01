@@ -55,6 +55,9 @@ export class CatalystHttpError extends Error {
       if (typeof parsed?.message === 'string' && parsed.message.length > 0) {
         return parsed.message
       }
+      if (typeof parsed?.error === 'string' && parsed.error.length > 0) {
+        return parsed.error
+      }
     } catch {
       // not JSON, fall back to raw text
     }

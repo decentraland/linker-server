@@ -1,9 +1,10 @@
 import type { IHttpServerComponent } from '@dcl/core-commons'
 import { isErrorWithMessage } from '@dcl/core-commons'
 import { InvalidRequestError } from '@dcl/http-commons'
+import { EntityFileTooLargeError, InvalidEntityIdError } from '../../logic/linker'
 import { parseAuthChainFromFields } from '../../util/auth-chain'
 import { CatalystHttpError } from '../../util/CatalystHttpError'
-import { isEntityFileOf, isValidEntityId } from '../../util/entity-id'
+import { MAX_ENTITY_FILE_SIZE_BYTES, isEntityFileOf, isPartialEntityId, isValidEntityId } from '../../util/entity-id'
 import { ForbiddenError } from '../errors'
 import type { FormHandlerContextWithPath } from '../../types'
 
@@ -57,7 +58,7 @@ export async function entitiesHandler(
 
     const entityId = entityIdField.value
     if (!isValidEntityId(entityId)) {
-      throw new InvalidRequestError('The entity id is not a valid content hash')
+      throw new InvalidEntityIdError(entityId)
     }
 
     // Ensure the signed payload matches the entity being deployed. Without this
@@ -67,13 +68,17 @@ export async function entitiesHandler(
       throw new ForbiddenError('Auth chain payload does not match the entity id')
     }
 
-    const isPartial = parsePartialFlag(formData.fields.partial?.value, context.url?.searchParams.get('partial'))
+    const isPartial = parsePartialFlag(formData.fields.partial?.value, context.url.searchParams.get('partial'))
+    if (isPartial && !isPartialEntityId(entityId)) {
+      throw new InvalidRequestError('Partial deployments require a CIDv1 entity id')
+    }
 
     // Only the first batch of a partial deployment carries the entity file; later batches are
     // checked against the copy staged on the catalyst.
     let entityBytes: Uint8Array | undefined = formData.files[entityId]?.value
     if (!entityBytes && isPartial) {
       entityBytes = await linker.getStagedEntityFile(entityId)
+      // Terminal for the client: the catalyst no longer has the upload (expired or never started).
       if (!entityBytes) {
         throw new InvalidRequestError(
           `The first partial request for an entity must include the entity file '${entityId}'`
@@ -83,12 +88,17 @@ export async function entitiesHandler(
     if (!entityBytes) {
       throw new InvalidRequestError('Missing entity file')
     }
+    if (entityBytes.byteLength > MAX_ENTITY_FILE_SIZE_BYTES) {
+      throw new EntityFileTooLargeError(MAX_ENTITY_FILE_SIZE_BYTES)
+    }
 
     // The catalyst picks the entity file by hash, so the pointers checked below must come from that file.
     if (!(await isEntityFileOf(entityId, entityBytes))) {
       throw new InvalidRequestError('The entity file does not hash to the entity id')
     }
-    const entityContent = Buffer.from(entityBytes).toString('utf-8')
+    const entityContent = Buffer.from(entityBytes.buffer, entityBytes.byteOffset, entityBytes.byteLength).toString(
+      'utf-8'
+    )
 
     let entity: unknown
     try {
@@ -157,7 +167,11 @@ export async function entitiesHandler(
       }
     }
 
-    if (error instanceof InvalidRequestError) {
+    if (
+      error instanceof InvalidRequestError ||
+      error instanceof InvalidEntityIdError ||
+      error instanceof EntityFileTooLargeError
+    ) {
       logger.warn('Invalid request in entity upload', { error: errorMessage })
       metrics.increment('linker_entity_upload_counter', { status: 'invalid_request' })
       return {

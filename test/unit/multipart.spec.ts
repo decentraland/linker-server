@@ -71,4 +71,43 @@ describe('when parsing a multipart request with multipartParserWrapper', () => {
       expect(handler).not.toHaveBeenCalled()
     })
   })
+  describe('and the files together exceed the configured total size', () => {
+    let form: FormData
+    let handler: jest.Mock
+
+    beforeEach(() => {
+      form = new FormData()
+      form.append('first', new Blob([Buffer.alloc(6)]), 'first')
+      form.append('second', new Blob([Buffer.alloc(6)]), 'second')
+      handler = jest.fn()
+    })
+
+    it('should reject with a total size error', async () => {
+      await expect(multipartParserWrapper(handler, { maxTotalFileSize: 10 })(buildContext(form))).rejects.toThrow(
+        'The upload exceeds the maximum total size'
+      )
+    })
+
+    it('should not invoke the handler', async () => {
+      await multipartParserWrapper(handler, { maxTotalFileSize: 10 })(buildContext(form)).catch(() => undefined)
+      expect(handler).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('and the files together fit the configured total size', () => {
+    let form: FormData
+    let handler: jest.Mock
+
+    beforeEach(() => {
+      form = new FormData()
+      form.append('first', new Blob([Buffer.alloc(5)]), 'first')
+      form.append('second', new Blob([Buffer.alloc(5)]), 'second')
+      handler = jest.fn().mockResolvedValueOnce({ status: 200 })
+    })
+
+    it('should invoke the handler with every file', async () => {
+      await multipartParserWrapper(handler, { maxTotalFileSize: 10 })(buildContext(form))
+      expect(Object.keys(handler.mock.calls[0][0].formData.files)).toEqual(['first', 'second'])
+    })
+  })
 })
